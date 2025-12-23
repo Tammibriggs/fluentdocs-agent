@@ -1,0 +1,86 @@
+"""
+Main FastAPI application entry point
+"""
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+import uvicorn
+from contextlib import asynccontextmanager
+from database import connect_db, close_db
+from routes.process_change_event import router as change_event_router
+from config import settings
+from utils.local_embedding_service import initialize_embedding_service
+
+
+# Lifespan events
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    print("Starting FluentDocs Agent...")
+    await connect_db()
+
+    # Initialize embedding service
+    try:
+        initialize_embedding_service()
+        print("✓ Embedding service initialized")
+    except Exception as e:
+        print(f"⚠ Warning: Failed to initialize embedding service: {e}")
+
+    print("✓ FluentDocs Agent started successfully")
+
+    yield
+
+    # Shutdown
+    print("Shutting down FluentDocs Agent...")
+    await close_db()
+    print("✓ FluentDocs Agent shut down successfully")
+
+
+# Create FastAPI app
+app = FastAPI(
+    title="FluentDocs Agent",
+    description="AI agent for detecting code changes and generating documentation updates",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Include routers
+app.include_router(change_event_router)
+
+
+@app.get("/")
+async def health_check():
+    """Health check endpoint"""
+    return {
+        "message": "FluentDocs Agent is running",
+        "status": "healthy"
+    }
+
+
+@app.get("/health")
+async def health():
+    """Health endpoint"""
+    from datetime import datetime
+    return {
+        "status": "healthy",
+        "timestamp": datetime.utcnow().isoformat()
+    }
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Global exception handler"""
+    print(f"Unhandled exception: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"message": str(exc)},
+    )
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=True
+    )
