@@ -3,12 +3,14 @@ API routes for processing change events
 """
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from qstash import Receiver
 from database import get_db
 from utils.doc_embedding_handler import handle_documentation_embedding, has_repository_embeddings
 from utils.code_change_analyzer import analyze_code_changes_with_diffs
 from utils.doc_outdatedness_detector import detect_outdated_documentation
 from utils.file_history_tracker import get_file_history_final_state
+from utils.sse_manager import sse_manager
 from config import settings
 from config.vector_search_index import (
     create_vector_search_index,
@@ -17,6 +19,7 @@ from config.vector_search_index import (
 from bson import ObjectId
 import json
 import time
+import asyncio
 
 router = APIRouter()
 receiver = Receiver(
@@ -44,10 +47,11 @@ async def verify_qstash_signature(request: Request, signature: str) -> bool:
         return False
 
 
-async def process_change_event_handler(change_event_id: str) -> dict:
+async def process_change_event_handler(change_event_id: str, send_progress_func=None) -> dict:
     """
     Process a change event - handles embedding, analysis, and outdated doc detection
     """
+    raised_error = ''
     db = get_db()
 
     # Fetch the change event
@@ -58,6 +62,13 @@ async def process_change_event_handler(change_event_id: str) -> dict:
         raise HTTPException(
             status_code=404, detail=f"ChangeEvent {change_event_id} not found")
 
+     # Send progress update
+    if send_progress_func:
+        await send_progress_func(
+            step="init",
+            status="processing",
+            message=f"Push request has started processing...",
+        )
     # Update status to processing
     await change_events_coll.update_one(
         {'_id': ObjectId(change_event_id)},
@@ -70,9 +81,16 @@ async def process_change_event_handler(change_event_id: str) -> dict:
         repository = await repos_coll.find_one({'_id': ObjectId(str(change_event['repoId']))})
 
         if not repository:
+            # Send progress update
+            if send_progress_func:
+                await send_progress_func(
+                    step="validation",
+                    status="failed",
+                    message="Repository not found",
+                )
             await change_events_coll.update_one(
                 {'_id': ObjectId(change_event_id)},
-                {'$set': {'status': 'failed'}}
+                {'$set': {'status': 'failed', 'summary': 'Repository not found'}}
             )
             raise HTTPException(status_code=404, detail="Repository not found")
 
@@ -83,9 +101,16 @@ async def process_change_event_handler(change_event_id: str) -> dict:
         )
 
         if not installation:
+            # Send progress update
+            if send_progress_func:
+                await send_progress_func(
+                    step="validation",
+                    status="failed",
+                    message="Installation not found",
+                )
             await change_events_coll.update_one(
                 {'_id': ObjectId(change_event_id)},
-                {'$set': {'status': 'failed'}}
+                {'$set': {'status': 'failed', 'summary': 'Installation not found'}}
             )
             raise HTTPException(
                 status_code=404, detail="Installation not found")
@@ -127,19 +152,37 @@ async def process_change_event_handler(change_event_id: str) -> dict:
 
             try:
                 start_time = time.time()
+
+                # Send progress update
+                if send_progress_func:
+                    await send_progress_func(
+                        step="embedding",
+                        status="processing",
+                        message="Embedding documentation...",
+                    )
+
                 await handle_documentation_embedding(
                     workspace_id,
                     repository,
                     all_changed_files,
-                    installation_id
+                    installation_id,
                 )
                 elapsed = time.time() - start_time
                 print(f"Embedding completed in {elapsed:.2f}s")
+
             except Exception as embed_error:
                 print(
                     f"Error handling documentation embedding for {repository['name']}: {embed_error}"
                 )
-                # Continue with analysis even if embedding fails
+                if send_progress_func:
+                    await send_progress_func(
+                        step="embedding",
+                        status="failed",
+                        message=f"Embedding failed: {str(embed_error)}"
+                    )
+
+                raised_error = "Documentation embedding failed"
+                raise
 
         else:
             print(
@@ -148,11 +191,26 @@ async def process_change_event_handler(change_event_id: str) -> dict:
 
         # Create vector search index if it doesn't exist
         try:
+            if send_progress_func:
+                await send_progress_func(
+                    step="vector_index",
+                    status="processing",
+                    message="Creating vector search index..."
+                )
+
             doc_embeddings_coll = db['docembeddings']
             await create_vector_search_index(doc_embeddings_coll)
             await verify_vector_search_index_ready(doc_embeddings_coll)
+
         except Exception as error:
             print(f"Error creating or verifying vector search index: {error}")
+            if send_progress_func:
+                await send_progress_func(
+                    step="vector_index",
+                    status="failed",
+                    message=f"Vector index creation failed: {str(error)}"
+                )
+            raised_error = "Vector index creation failed"
             raise
 
         # Analyze code changes if non-doc files changed and embeddings exist
@@ -197,6 +255,13 @@ async def process_change_event_handler(change_event_id: str) -> dict:
 
                 if has_files_to_analyze:
                     # Analyze code changes by fetching actual diffs from GitHub
+                    if send_progress_func:
+                        await send_progress_func(
+                            step="code_analysis",
+                            status="processing",
+                            message=f"Analyzing {len(non_doc_changed_files)} code file changes..."
+                        )
+
                     analysis = await analyze_code_changes_with_diffs({
                         'owner': repository['githubOwner'],
                         'repo': repository['name'],
@@ -208,6 +273,13 @@ async def process_change_event_handler(change_event_id: str) -> dict:
                         f"Code change summary: {analysis['summary'][:50]}...")
 
                     # Find potentially outdated documentation
+                    if send_progress_func:
+                        await send_progress_func(
+                            step="outdated_detection",
+                            status="processing",
+                            message="Detecting potentially outdated documentation..."
+                        )
+
                     outdated_result = await detect_outdated_documentation(
                         workspace_id,
                         analysis['embedding'],
@@ -234,52 +306,105 @@ async def process_change_event_handler(change_event_id: str) -> dict:
                             )
 
                         # TODO: Create DocChange records and trigger update suggestions
+                        # TODO: Store unique oudated docs in change event
+
+                        if send_progress_func:
+                            await send_progress_func(
+                                step="processing",
+                                status="completed",
+                                message=f"Found {len(unique_files)} potentially outdated section(s)",
+                            )
+                        # Update ChangeEvent status to completed
+                        await change_events_coll.update_one(
+                            {'_id': ObjectId(change_event_id)},
+                            {'$set': {'status': 'completed',
+                                      'summary': analysis['summary']}}
+                        )
+
                     else:
                         print("No potentially outdated documentation detected.")
+                        if send_progress_func:
+                            await send_progress_func(
+                                step="outdated_detection",
+                                status="completed",
+                                message="No outdated documentation detected"
+                            )
+                        await change_events_coll.update_one(
+                            {'_id': ObjectId(change_event_id)},
+                            {'$set': {'status': 'completed',
+                                      'summary': 'No outdated documentation detected'}}
+                        )
 
-                    # Update ChangeEvent status to completed
-                    await change_events_coll.update_one(
-                        {'_id': ObjectId(change_event_id)},
-                        {'$set': {'status': 'completed'}}
-                    )
                     print(
                         f"ChangeEvent {change_event_id} completed successfully")
 
                 else:
+                    if send_progress_func:
+                        await send_progress_func(
+                            step="processing",
+                            status="completed",
+                            message="No code changes to analyze",
+                        )
+
                     # No commits to analyze, mark as skipped
                     await change_events_coll.update_one(
                         {'_id': ObjectId(change_event_id)},
-                        {'$set': {'status': 'skipped'}}
+                        {'$set': {'status': 'completed',
+                                  'summary': 'No code changes to analyze'}}
                     )
+
                     print(
                         f"ChangeEvent {change_event_id} skipped - no code files to analyze"
                     )
 
-            except Exception as analysis_error:
+            except Exception as update_suggestion_error:
                 print(
-                    f"Error analyzing code changes for {repository['name']}: {analysis_error}"
+                    f"Error processing code changes for {repository['name']}: {update_suggestion_error}"
                 )
+                if send_progress_func:
+                    await send_progress_func(
+                        step="update_suggestion",
+                        status="failed",
+                        message=f"Analysis failed: {str(update_suggestion_error)}"
+                    )
                 await change_events_coll.update_one(
                     {'_id': ObjectId(change_event_id)},
-                    {'$set': {'status': 'failed'}}
+                    {'$set': {'status': 'failed',
+                              'summary': f'Analysis failed: {str(update_suggestion_error)}'}}
                 )
+                raised_error = f"Analysis failed: {str(update_suggestion_error)}"
                 raise
 
         elif len(non_doc_changed_files) == 0:
+
+            if send_progress_func:
+                await send_progress_func(
+                    step="update_suggestion",
+                    status="completed",
+                    message="No new AI suggestions. Only documentation files were changed."
+                )
             # Only doc files changed, mark as completed
             await change_events_coll.update_one(
                 {'_id': ObjectId(change_event_id)},
-                {'$set': {'status': 'completed'}}
+                {'$set': {'status': 'completed',
+                          'summary': 'No new AI suggestions. Only documentation files were changed.'}}
             )
             print(
                 f"ChangeEvent {change_event_id} completed - only documentation files changed"
             )
 
         else:
+            if send_progress_func:
+                await send_progress_func(
+                    step="update_suggestion",
+                    status="skipped",
+                    message="no embeddings available for analysis."
+                )
             # No embeddings exist after processing, mark as skipped
             await change_events_coll.update_one(
                 {'_id': ObjectId(change_event_id)},
-                {'$set': {'status': 'skipped'}}
+                {'$set': {'status': 'skipped',
+                          'summary': 'no embeddings available for analysis'}}
             )
             print(
                 f"ChangeEvent {change_event_id} skipped - no embeddings available for analysis"
@@ -296,15 +421,16 @@ async def process_change_event_handler(change_event_id: str) -> dict:
             {'_id': ObjectId(change_event_id)},
             {'$set': {'status': 'failed'}}
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=500, detail=raised_error if raised_error else str(e))
 
 
 @router.post("/process-change-event")
 async def process_change_event(request: Request):
     """
     Main endpoint for processing change events from QStash
+    Publishes workspace notifications and starts processing
     """
-    print('reached')
     try:
         # Verify QStash signature
         signature = request.headers.get('upstash-signature', '')
@@ -324,8 +450,29 @@ async def process_change_event(request: Request):
 
             print(f"Processing ChangeEvent: {change_event_id}")
 
-            # Process the change event
-            result = await process_change_event_handler(change_event_id)
+            # Fetch change event and workspace info for notification
+            db = get_db()
+            change_events_coll = db['changeevents']
+            change_event = await change_events_coll.find_one({'_id': ObjectId(change_event_id)})
+
+            if change_event:
+                workspace_id = str(change_event['workspaceId'])
+                # Publish workspace notification that a new change event started
+                await sse_manager.send_workspace_notification(
+                    workspace_id,
+                    notification_type="new_change_event",
+                    data={
+                        "changeEventId": change_event_id,
+                        "status": "pending",
+                        "type": change_event.get('type', 'unknown')
+                    }
+                )
+
+            # Create a progress callback that emits via SSE manager
+            async def emit_progress(step, status, message, details=None):
+                await sse_manager.send_progress(change_event_id, step, status, message, details)
+
+            result = await process_change_event_handler(change_event_id, send_progress_func=emit_progress)
 
             return {
                 'message': 'Change event processed successfully',
@@ -340,3 +487,128 @@ async def process_change_event(request: Request):
     except Exception as e:
         print(f"Error processing change event: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+async def generate_changeevent_sse(change_event_id: str, request: Request):
+    """
+    Generate SSE stream for change event progress updates
+    Sends current snapshot on connect, then streams live updates
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def send_cb(payload: dict):
+        try:
+            await queue.put(payload)
+        except Exception as e:
+            print(f"Error queueing SSE message: {e}")
+
+    # Register for live updates
+    sse_manager.register_changeevent(change_event_id, send_cb)
+
+    try:
+        # Send current snapshot if available (for late joiners)
+        snapshot = sse_manager.get_changeevent_snapshot(change_event_id)
+        if snapshot:
+            yield f"data: {json.dumps({'snapshot': True, 'payload': snapshot})}\n\n"
+
+        # Stream live updates with heartbeat
+        while True:
+            try:
+                # Wait for message with 15s timeout for heartbeat
+                payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                yield f"data: {json.dumps({'snapshot': False, 'payload': payload})}\n\n"
+            except asyncio.TimeoutError:
+                # Send heartbeat comment (keeps connection alive)
+                yield ": ping\n\n"
+
+            # Check if client disconnected
+            if await request.is_disconnected():
+                print(
+                    f"Client disconnected from changeevent stream: {change_event_id}")
+                break
+
+    except Exception as e:
+        print(f"Error in SSE stream: {e}")
+        yield f"data: {json.dumps({'error': str(e)})}\n\n"
+    finally:
+        sse_manager.unregister_changeevent(change_event_id, send_cb)
+
+
+@router.get("/events/changeevent/{change_event_id}")
+async def changeevent_stream(change_event_id: str, request: Request):
+    """
+    SSE endpoint for streaming change event progress updates
+    Clients connect here to receive real-time progress of a change event
+    """
+
+    # TODO: Add authentication/authorization to verify user can access this change event
+    return StreamingResponse(
+        generate_changeevent_sse(change_event_id, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+
+async def generate_workspace_sse(workspace_id: str, request: Request):
+    """
+    Generate SSE stream for workspace notifications
+    Sends current snapshot on connect, then streams live updates
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def send_cb(payload: dict):
+        try:
+            await queue.put(payload)
+        except Exception as e:
+            print(f"Error queueing workspace SSE message: {e}")
+
+    # Register for workspace notifications
+    sse_manager.register_workspace(workspace_id, send_cb)
+
+    try:
+        # Send current snapshot if available (for late joiners)
+        snapshot = sse_manager.get_workspace_snapshot(workspace_id)
+        if snapshot:
+            yield f"data: {json.dumps({'snapshot': True, 'payload': snapshot})}\n\n"
+
+        # Stream notifications with heartbeat
+        while True:
+            try:
+                # Wait for message with 15s timeout for heartbeat
+                payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                yield f"data: {json.dumps({'snapshot': False, 'payload': payload})}\n\n"
+            except asyncio.TimeoutError:
+                # Send heartbeat comment
+                yield ": ping\n\n"
+
+            # Check if client disconnected
+            if await request.is_disconnected():
+                print(
+                    f"Client disconnected from workspace stream: {workspace_id}")
+                break
+
+    except Exception as e:
+        print(f"Error in workspace SSE stream: {e}")
+        yield f"data: {json.dumps({'error': str(e)})}\n\n"
+    finally:
+        sse_manager.unregister_workspace(workspace_id, send_cb)
+
+
+@router.get("/events/workspace/{workspace_id}")
+async def workspace_stream(workspace_id: str, request: Request):
+    """
+    SSE endpoint for workspace notifications
+    Clients connect here to be notified of new change events and processing status
+    """
+    # TODO: Add authentication/authorization to verify user owns/is member of this workspace
+    return StreamingResponse(
+        generate_workspace_sse(workspace_id, request),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+    )

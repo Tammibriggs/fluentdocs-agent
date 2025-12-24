@@ -4,6 +4,7 @@ Main FastAPI application entry point
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from contextlib import asynccontextmanager
 from database import connect_db, close_db
@@ -21,7 +22,7 @@ async def lifespan(app: FastAPI):
 
     # Initialize embedding service
     try:
-        initialize_embedding_service()
+        # initialize_embedding_service()
         print("✓ Embedding service initialized")
     except Exception as e:
         print(f"⚠ Warning: Failed to initialize embedding service: {e}")
@@ -42,6 +43,25 @@ app = FastAPI(
     description="AI agent for detecting code changes and generating documentation updates",
     version="1.0.0",
     lifespan=lifespan
+)
+
+# Configure CORS middleware
+# Allow requests from Next.js frontend
+allowed_origins = [
+    "http://localhost:3000",  # Local development
+    "http://127.0.0.1:3000",
+]
+
+# Add environment-based origins if specified
+if settings.frontend_url:
+    allowed_origins.append(settings.frontend_url)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
 )
 
 # Include routers

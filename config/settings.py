@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     port: int = int(os.getenv("PORT", "3001"))
     host: str = os.getenv("HOST", "0.0.0.0")
 
+    # Frontend URL for CORS
+    frontend_url: str = os.getenv("FRONTEND_URL", "")
+
     class Config:
         env_file = ".env"
 
