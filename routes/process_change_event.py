@@ -11,12 +11,15 @@ from utils.code_change_analyzer import analyze_code_changes_with_diffs
 from utils.doc_outdatedness_detector import detect_outdated_documentation
 from utils.file_history_tracker import get_file_history_final_state
 from utils.sse_manager import sse_manager
+from utils.doc_update_generator import generate_doc_updates
+from utils.github_app import get_github_app
 from config import settings
 from config.vector_search_index import (
     create_vector_search_index,
     verify_vector_search_index_ready,
 )
 from bson import ObjectId
+from datetime import datetime, timezone
 import json
 import time
 import asyncio
@@ -34,11 +37,23 @@ async def verify_qstash_signature(request: Request, signature: str) -> bool:
         return False
 
     try:
-        body = await request.body()
+        # Get the raw body bytes
+        body_bytes = await request.body()
+        body_str = body_bytes.decode('utf-8')
+
+        # Use the absolute URL as sent by QStash.
+        # If behind a proxy, you might need to reconstruct this from headers
+        # or use a configuration setting for the public URL.
+        url = str(request.url)
+
+        print(f'Qstash returned URL {url}')
+
+        # Some environments might change the protocol or host.
+        # Ensure this matches the 'url' you configured in the QStash console.
         receiver.verify(
-            body=body.decode(),
+            body=body_str,
             signature=signature,
-            url=str(request.url)
+            url=url
         )
         return True
 
@@ -284,7 +299,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         workspace_id,
                         analysis['embedding'],
                         analysis['summary'],
-                        0.7
+                        0.65
                     )
 
                     if outdated_result['matches']:
@@ -292,33 +307,100 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                             f"Found {len(outdated_result['matches'])} potentially outdated doc section(s):"
                         )
 
-                        # Deduplicate by file path, keeping highest score per file
-                        unique_files = {}
+                        # Group matches by file path (keep ALL chunks per file)
+                        fileMatches = {}
                         for match in outdated_result['matches']:
-                            file_path = match['file_path']
-                            if file_path not in unique_files:
-                                unique_files[file_path] = match
+                            filePath = match['file_path']
+                            if filePath not in fileMatches:
+                                fileMatches[filePath] = []
+                            fileMatches[filePath].append(match)
 
-                        # Print deduplicated results
-                        for file_path, match in unique_files.items():
+                        potentiallyOutdatedDocs = list(fileMatches.keys())
+                        actualOutdatedDocs = []
+
+                        # Print grouped results
+                        for filePath, matches in fileMatches.items():
                             print(
-                                f"  - {match['file_path']} (chunk {match['chunk_index']}): score {match['score']:.3f}"
+                                f"  File: {filePath} ({len(matches)} outdated sections)")
+                            for match in matches:
+                                print(
+                                    f"    - Chunk {match['chunk_index']}: score {match['score']:.3f}")
+
+                        # Create DocChange records and trigger update suggestions
+                        docChangesColl = db['docchanges']
+
+                        # 1. Fetch full content from GitHub
+                        githubApp = get_github_app()
+                        client = await githubApp.get_github_client(installation_id)
+                        repo = client.get_repo(
+                            f"{repository['githubOwner']}/{repository['name']}")
+
+                        if send_progress_func:
+                            await send_progress_func(
+                                step="update_suggestion",
+                                status="processing",
+                                message=f"Determining if detected docs are outdated and generating update suggestions..."
                             )
 
-                        # TODO: Create DocChange records and trigger update suggestions
-                        # TODO: Store unique oudated docs in change event
+                        for filePath, matches in fileMatches.items():
+                            try:
+                                fileContent = repo.get_contents(
+                                    filePath).decoded_content.decode()
+
+                                # 2. Generate updates (pass ALL matches for this file)
+                                updateResult = await generate_doc_updates(
+                                    filePath,
+                                    fileContent,
+                                    matches,  # Pass all outdated chunks for this file
+                                    analysis['summary'],
+                                    analysis.get('diff_context', '')
+                                )
+
+                                if updateResult['status'] == 'success':
+                                    actualOutdatedDocs.append(filePath)
+                                    # 3. Store the suggested change
+                                    await docChangesColl.insert_one({
+                                        'changeEventId': ObjectId(change_event_id),
+                                        'workspaceId': ObjectId(workspace_id),
+                                        'filePath': filePath,
+                                        'originalContent': fileContent,
+                                        'suggestedContent': updateResult['updated_content'],
+                                        'diffSummary': updateResult['summary'],
+                                        'patches': updateResult['patches'],
+                                        'affectedChunks': [m['chunk_index'] for m in matches],
+                                        'status': 'pending',
+                                        'createdAt': datetime.now(timezone.utc)
+                                    })
+                                    print(
+                                        f"Successfully generated updates for {filePath} ({len(matches)} sections)")
+                                elif updateResult['status'] == 'no_changes':
+                                    print(
+                                        f"No changes needed for {filePath} after AI review.")
+                                else:
+                                    print(
+                                        f"Failed to generate updates for {filePath}: {updateResult.get('message', 'Unknown error')}")
+
+                            except Exception as e:
+                                print(
+                                    f"Error generating updates for {filePath}: {e}")
 
                         if send_progress_func:
                             await send_progress_func(
                                 step="processing",
                                 status="completed",
-                                message=f"Found {len(unique_files)} potentially outdated section(s)",
+                                message=analysis['summary'],
+                                potentiallyOutdatedDocs=potentiallyOutdatedDocs,
+                                outdatedDocs=actualOutdatedDocs
                             )
                         # Update ChangeEvent status to completed
                         await change_events_coll.update_one(
                             {'_id': ObjectId(change_event_id)},
-                            {'$set': {'status': 'completed',
-                                      'summary': analysis['summary']}}
+                            {'$set': {
+                                'status': 'completed',
+                                'summary': analysis['summary'],
+                                'potentiallyOutdatedDocs': potentiallyOutdatedDocs,
+                                'outdatedDocs': actualOutdatedDocs
+                            }}
                         )
 
                     else:
@@ -331,8 +413,12 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                             )
                         await change_events_coll.update_one(
                             {'_id': ObjectId(change_event_id)},
-                            {'$set': {'status': 'completed',
-                                      'summary': 'No outdated documentation detected'}}
+                            {'$set': {
+                                'status': 'completed',
+                                'summary': analysis['summary'],
+                                'potentiallyOutdatedDocs': [],
+                                'outdatedDocs': []
+                            }}
                         )
 
                     print(

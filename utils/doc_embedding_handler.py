@@ -8,6 +8,7 @@ from utils.chunk_document import chunk_document
 from utils.local_embedding_service import generate_embeddings
 from utils.github_app import get_github_app
 from bson import ObjectId
+from datetime import datetime, timezone
 
 
 async def has_repository_embeddings(workspace_id: str) -> bool:
@@ -92,10 +93,10 @@ async def delete_file_embeddings(workspace_id: str, file_paths: List[str]) -> in
 async def store_embeddings(
     workspace_id: str,
     file_path: str,
-    chunks: List[str],
+    chunks: List[dict],
     embeddings: List[List[float]]
 ) -> List[dict]:
-    """Store embeddings in the database"""
+    """Store embeddings in the database with chunk metadata for reconstruction"""
     db = get_db()
     collection = db['docembeddings']
 
@@ -103,9 +104,12 @@ async def store_embeddings(
         {
             'workspaceId': ObjectId(workspace_id),
             'filePath': file_path,
-            'chunkIndex': i,
-            'chunkContent': chunk,
+            'chunkContent': chunk['content'],
             'embedding': embeddings[i],
+            'header': chunk['header'],
+            'headerLevel': chunk['header_level'],
+            'chunkIndex': chunk['chunk_index'],
+            'createdAt': datetime.now(timezone.utc)
         }
         for i, chunk in enumerate(chunks)
     ]
@@ -137,8 +141,9 @@ async def process_and_embed_doc_file(
             print(f"No content chunks found for {file_path}")
             return
 
-        # Generate embeddings
-        embeddings = generate_embeddings(chunks)
+        # Generate embeddings from chunk content
+        chunk_contents = [chunk['content'] for chunk in chunks]
+        embeddings = generate_embeddings(chunk_contents)
 
         # Store in database
         await store_embeddings(workspace_id, file_path, chunks, embeddings)

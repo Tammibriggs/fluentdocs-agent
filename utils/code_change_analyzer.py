@@ -18,6 +18,7 @@ class CodeChange:
 
 class AnalysisResult(TypedDict):
     summary: str
+    diff_context: str
     embedding: List[float]
     changedFiles: List[str]
 
@@ -90,7 +91,6 @@ async def generate_code_change_summary_with_diffs(
     prompt = f"""You are analyzing code changes in a repository. Based on the commit messages and actual code diffs below, provide a concise technical summary that describes:
 1. What functionality was added, modified, or removed
 2. What concepts, APIs, or features are affected
-3. What documentation topics might need updating
 
 Commit Messages:
 {commit_context}
@@ -100,7 +100,15 @@ Code Diffs:
 
 {f"Other changed files (no diff available): {files_without_patches}" if files_without_patches else ""}
 
-Provide a clear, technical summary (3-5 sentences) focusing on the functional impact. This summary will be used to find related documentation that may need updating. Focus on the actual code changes shown in the diffs."""
+Please produce a focused technical summary with the following structure and constraints:
+- Start with one concise sentence that clearly states the primary functional impact of the changes.
+- Follow with 4-7 additional sentences (total 5-8 sentences) that elaborate on the impact, affected components, and why documentation should be updated.
+- In those sentences explicitly mention specific code elements observed in the diffs (file paths, function or class names, method signatures, API names, constants) where applicable.
+- To improve downstream vector search/embedding recall, repeat each important identifier or concept at least twice across the summary using slightly different phrasing (for example: "The change updates Foo.bar() in src/foo.py — Foo.bar() now returns X.").
+- Provide a final single-line, comma-separated "Key terms:" list of the most important identifiers and phrases extracted from the diffs (file names, function names, classes, APIs).
+- Keep the content factual, refrain from speculation, and avoid including code snippets or full diffs.
+
+This summary will be used to find related documentation that may need updating, so focus on naming and repeating the concrete code changes seen in the diffs."""
 
     result = await call_llm(prompt)
     print(result)
@@ -187,6 +195,16 @@ async def analyze_code_changes_with_diffs(options: Dict) -> AnalysisResult:
             patch="\n\n".join(state.patches)
         ))
 
+    # Build diff context for the update generator
+    diff_context_parts = []
+    for change in code_changes:
+        if change.patch:
+            diff_text = f"File: {change.file_path} ({change.change_type})\nDiff:\n{change.patch}"
+            diff_context_parts.append(diff_text)
+
+    diff_context = "\n\n---\n\n".join(
+        diff_context_parts) if diff_context_parts else ""
+
     removed_count = len([f for f in included_files if any(
         c.file_path == f and c.change_type == "removed"
         for c in code_changes
@@ -202,6 +220,7 @@ async def analyze_code_changes_with_diffs(options: Dict) -> AnalysisResult:
 
     return {
         'summary': summary,
+        'diff_context': diff_context,
         'embedding': embedding,
         'changedFiles': included_files,
     }

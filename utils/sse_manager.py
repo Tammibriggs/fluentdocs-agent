@@ -5,7 +5,7 @@ In-memory pub/sub system for live progress streaming
 
 import asyncio
 from typing import Dict, Set, Callable, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class SSEManager:
@@ -58,7 +58,7 @@ class SSEManager:
             "type": notification_type,
             "workspace_id": workspace_id,
             "data": data,
-            "timestamp": datetime.utcnow().isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         }
 
         # Update snapshot for late joiners
@@ -91,7 +91,7 @@ class SSEManager:
             "step": step,
             "status": status,
             "message": message,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "details": details or {}
         }
 

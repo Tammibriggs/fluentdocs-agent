@@ -11,6 +11,7 @@ from database import connect_db, close_db
 from routes.process_change_event import router as change_event_router
 from config import settings
 from utils.local_embedding_service import initialize_embedding_service
+from datetime import datetime, timezone
 
 
 # Lifespan events
@@ -80,10 +81,9 @@ async def health_check():
 @app.get("/health")
 async def health():
     """Health endpoint"""
-    from datetime import datetime
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
 
