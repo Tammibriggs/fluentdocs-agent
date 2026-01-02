@@ -11,8 +11,8 @@ from config import settings
 
 # LLM Model configurations
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
     'gemini-3-flash-preview',
+    "gemini-2.5-flash",
 ]
 
 OPENAI_MODELS = [

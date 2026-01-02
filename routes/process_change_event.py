@@ -13,6 +13,7 @@ from utils.file_history_tracker import get_file_history_final_state
 from utils.sse_manager import sse_manager
 from utils.doc_update_generator import generate_doc_updates
 from utils.github_app import get_github_app
+from utils.github_pr_manager import create_or_update_github_pr
 from config import settings
 from config.vector_search_index import (
     create_vector_search_index,
@@ -328,6 +329,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
 
                         # Create DocChange records and trigger update suggestions
                         docChangesColl = db['docchanges']
+                        created_doc_changes = []
 
                         # 1. Fetch full content from GitHub
                         githubApp = get_github_app()
@@ -339,7 +341,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                             await send_progress_func(
                                 step="update_suggestion",
                                 status="processing",
-                                message=f"Determining if detected docs are outdated and generating update suggestions..."
+                                message=f"Determining if detected docs are outdated and generating updates..."
                             )
 
                         for filePath, matches in fileMatches.items():
@@ -359,7 +361,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                                 if updateResult['status'] == 'success':
                                     actualOutdatedDocs.append(filePath)
                                     # 3. Store the suggested change
-                                    await docChangesColl.insert_one({
+                                    doc_change_data = {
                                         'changeEventId': ObjectId(change_event_id),
                                         'workspaceId': ObjectId(workspace_id),
                                         'filePath': filePath,
@@ -370,7 +372,9 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                                         'affectedChunks': [m['chunk_index'] for m in matches],
                                         'status': 'pending',
                                         'createdAt': datetime.now(timezone.utc)
-                                    })
+                                    }
+                                    await docChangesColl.insert_one(doc_change_data)
+                                    created_doc_changes.append(doc_change_data)
                                     print(
                                         f"Successfully generated updates for {filePath} ({len(matches)} sections)")
                                 elif updateResult['status'] == 'no_changes':
@@ -387,20 +391,72 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         if send_progress_func:
                             await send_progress_func(
                                 step="processing",
-                                status="completed",
+                                status="processing",
                                 message=analysis['summary'],
                                 potentiallyOutdatedDocs=potentiallyOutdatedDocs,
                                 outdatedDocs=actualOutdatedDocs
                             )
-                        # Update ChangeEvent status to completed
+
+                        # Update ChangeEvent status
                         await change_events_coll.update_one(
                             {'_id': ObjectId(change_event_id)},
                             {'$set': {
-                                'status': 'completed',
                                 'summary': analysis['summary'],
                                 'potentiallyOutdatedDocs': potentiallyOutdatedDocs,
                                 'outdatedDocs': actualOutdatedDocs
                             }}
+                        )
+
+                        pr_result = None
+                        # If automationMode is 'pull-request', we need to trigger PR creation
+                        if change_event.get('automationMode') == 'pull-request' and actualOutdatedDocs:
+                            print(
+                                f"Automation mode is pull-request for {change_event_id}. Creating/Updating PR...")
+                            try:
+                                if send_progress_func:
+                                    await send_progress_func(
+                                        step="pr_creation",
+                                        status="processing",
+                                        message="Creating/Updating Pull Request on GitHub..."
+                                    )
+
+                                pr_result = await create_or_update_github_pr(
+                                    repository,
+                                    installation_id,
+                                    change_event,
+                                    created_doc_changes
+                                )
+
+                            except Exception as pr_error:
+                                print(
+                                    f"Error creating PR in automation mode: {pr_error}")
+                                if send_progress_func:
+                                    await send_progress_func(
+                                        step="pr_creation",
+                                        status="failed",
+                                        message=f"Failed to create PR: {str(pr_error)}"
+                                    )
+
+                        # Prepare update and progress data
+                        update_fields = {'status': 'completed'}
+                        progress_params = {
+                            'step': "processing",
+                            'status': "completed",
+                            'message': analysis['summary']
+                        }
+
+                        if pr_result and pr_result.get('prUrl'):
+                            update_fields['pullRequestUrl'] = pr_result['prUrl']
+                            progress_params[
+                                'message'] = f"Pull Request created/updated: {pr_result['prUrl']}"
+                            progress_params['pullRequestUrl'] = pr_result['prUrl']
+
+                        if send_progress_func:
+                            await send_progress_func(**progress_params)
+
+                        await change_events_coll.update_one(
+                            {'_id': ObjectId(change_event_id)},
+                            {'$set': update_fields}
                         )
 
                     else:

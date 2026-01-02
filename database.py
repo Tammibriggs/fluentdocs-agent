@@ -57,7 +57,7 @@ async def connect_db():
                     },
                     "status": {
                         "bsonType": "string",
-                        "enum": ["pending", "edited", "reviewed", "ready", "applied"]
+                        "enum": ["pending", "edited", "reviewed"]
                     },
                     "createdAt": {"bsonType": "date"},
                     "updatedAt": {"bsonType": "date"},
@@ -92,6 +92,7 @@ async def connect_db():
                     "status": {"bsonType": "string", "enum": ["pending", "processing", "skipped", "completed", "failed"]},
                     "automationMode": {"bsonType": "string", "enum": ["pull-request", "suggest-only"]},
                     "type": {"bsonType": "string", "enum": ["doc-only", "code-only", "mixed"]},
+                    "pullRequestUrl": {"bsonType": ["string", "null"]},
                     "createdAt": {"bsonType": "date"},
                     "updatedAt": {"bsonType": "date"},
                 },
