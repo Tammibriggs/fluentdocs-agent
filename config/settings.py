@@ -9,12 +9,6 @@ class Settings(BaseSettings):
     # MongoDB
     mongodb_uri: str = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
 
-    # Gemini AI
-    gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
-
-    # OpenAI
-    openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-
     # Embedding Service
     embedding_service_url: str = os.getenv(
         "EMBEDDING_SERVICE_URL", "http://localhost:5000")
@@ -34,6 +28,9 @@ class Settings(BaseSettings):
 
     # Frontend URL for CORS
     frontend_url: str = os.getenv("FRONTEND_URL", "")
+
+    # Encryption
+    encryption_key: str = os.getenv("ENCRYPTION_KEY", "")
 
     class Config:
         env_file = ".env"

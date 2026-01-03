@@ -201,8 +201,6 @@ async def handle_documentation_embedding(
             f for f in changed_files if f in all_doc_files
         ]
 
-        print(changed_doc_files)
-
         if len(changed_doc_files) == 0:
             print(
                 "No documentation files changed in this push. Skipping embedding update."

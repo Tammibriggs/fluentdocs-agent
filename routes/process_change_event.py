@@ -78,13 +78,6 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
         raise HTTPException(
             status_code=404, detail=f"ChangeEvent {change_event_id} not found")
 
-     # Send progress update
-    if send_progress_func:
-        await send_progress_func(
-            step="init",
-            status="processing",
-            message=f"Push request has started processing...",
-        )
     # Update status to processing
     await change_events_coll.update_one(
         {'_id': ObjectId(change_event_id)},
@@ -134,17 +127,93 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
         installation_id = installation['githubInstallationId']
         workspace_id = str(change_event['workspaceId'])
 
+        # Fetch workspace and user for credit check
+        workspaces_coll = db['workspaces']
+        workspace = await workspaces_coll.find_one({'_id': ObjectId(workspace_id)})
+        if not workspace:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+
+        users_coll = db['users']
+        user = await users_coll.find_one({'_id': ObjectId(str(workspace['userId']))})
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        # Get user's LLM API key
+        llm_settings = user.get('llmSettings', {})
+        user_api_key = llm_settings.get('apiKey')
+
+        if not user_api_key:
+            if send_progress_func:
+                await send_progress_func(
+                    step="validation",
+                    status="failed",
+                    message="LLM API key not found. Please configure your LLM settings.",
+                )
+            await change_events_coll.update_one(
+                {'_id': ObjectId(change_event_id)},
+                {'$set': {'status': 'failed', 'summary': 'LLM API key not found'}}
+            )
+            return {'status': 'failed', 'message': 'LLM API key not found'}
+
+        # Check if user has credits
+        if user.get('scanCredits') <= 0:
+            if send_progress_func:
+                await send_progress_func(
+                    step="init",
+                    status="failed",
+                    message="Insufficient scan credits. Please upgrade your plan.",
+                )
+            await change_events_coll.update_one(
+                {'_id': ObjectId(change_event_id)},
+                {'$set': {'status': 'failed', 'summary': 'Insufficient scan credits'}}
+            )
+            return {'status': 'failed', 'message': 'Insufficient scan credits'}
+
         print(f'This is the installation id {installation_id}')
 
         # Ensure installation_id is an integer
         if isinstance(installation_id, str):
             installation_id = int(installation_id)
 
+        # Compute original code changes for the current change event only
+        original_file_history = get_file_history_final_state(
+            change_event['commits'])
+        original_code_changes = {
+            "added": original_file_history['filesAdded'],
+            "modified": original_file_history['filesModified'],
+            "deleted": original_file_history['filesRemoved']
+        }
+
+        # Check for failed 'doc-only' events in this workspace to include their files
+        failed_doc_only_events = await change_events_coll.find({
+            'workspaceId': ObjectId(workspace_id),
+            'type': 'doc-only',
+            'status': 'failed'
+        }).to_list(length=100)
+
+        all_commits = list(change_event['commits'])
+        if failed_doc_only_events:
+            print(
+                f"Found {len(failed_doc_only_events)} failed doc-only events. Including their commits.")
+            for failed_event in failed_doc_only_events:
+                all_commits.extend(failed_event.get('commits', []))
+
         # Track file history to determine final state (excludes added-then-removed files)
-        file_history = get_file_history_final_state(change_event['commits'])
+        file_history = get_file_history_final_state(all_commits)
         files_added = file_history['filesAdded']
         files_modified = file_history['filesModified']
         files_removed = file_history['filesRemoved']
+
+        # Send progress update with original code changes
+        if send_progress_func:
+            await send_progress_func(
+                step="init",
+                status="processing",
+                message=f"Push request has started processing...",
+                details={
+                    "codeChanges": original_code_changes
+                }
+            )
 
         all_changed_files = files_added + files_modified + files_removed
 
@@ -183,6 +252,16 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                     all_changed_files,
                     installation_id,
                 )
+
+                # If we successfully embedded, mark failed doc-only events as completed/skipped
+                if failed_doc_only_events:
+                    await change_events_coll.update_many(
+                        {'_id': {'$in': [e['_id']
+                                         for e in failed_doc_only_events]}},
+                        {'$set': {'status': 'completed',
+                                  'summary': 'Processed as part of a subsequent change event'}}
+                    )
+
                 elapsed = time.time() - start_time
                 print(f"Embedding completed in {elapsed:.2f}s")
 
@@ -232,7 +311,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
         # Analyze code changes if non-doc files changed and embeddings exist
         non_doc_changed_files = [
             f for f in all_changed_files
-            if not any(f.startswith(doc_path) or f == doc_path for doc_path in repository.get('docs_path', []))
+            if not any(f.startswith(doc_path) or f == doc_path for doc_path in repository.get('docsPath', []))
         ]
 
         # Re-check embeddings after potential embedding
@@ -283,6 +362,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         'repo': repository['name'],
                         'installation_id': installation_id,
                         'commits': commit_infos,
+                        'api_key': user_api_key,
                     })
 
                     print(
@@ -304,10 +384,6 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                     )
 
                     if outdated_result['matches']:
-                        print(
-                            f"Found {len(outdated_result['matches'])} potentially outdated doc section(s):"
-                        )
-
                         # Group matches by file path (keep ALL chunks per file)
                         fileMatches = {}
                         for match in outdated_result['matches']:
@@ -317,6 +393,23 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                             fileMatches[filePath].append(match)
 
                         potentiallyOutdatedDocs = list(fileMatches.keys())
+
+                        # Check if user has enough credits for these potential docs
+                        credit_cost = len(potentiallyOutdatedDocs)
+                        if user.get('scanCredits') < credit_cost:
+                            if send_progress_func:
+                                await send_progress_func(
+                                    step="outdated_detection",
+                                    status="failed",
+                                    message=f"Insufficient credits to process {credit_cost} potential documentation updates.",
+                                )
+                            await change_events_coll.update_one(
+                                {'_id': ObjectId(change_event_id)},
+                                {'$set': {
+                                    'status': 'failed', 'summary': 'Insufficient credits for detected updates'}}
+                            )
+                            return {'status': 'failed', 'message': 'Insufficient credits'}
+
                         actualOutdatedDocs = []
 
                         # Print grouped results
@@ -355,25 +448,48 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                                     fileContent,
                                     matches,  # Pass all outdated chunks for this file
                                     analysis['summary'],
+                                    user_api_key,
                                     analysis.get('diff_context', '')
                                 )
 
                                 if updateResult['status'] == 'success':
                                     actualOutdatedDocs.append(filePath)
                                     # 3. Store the suggested change
-                                    doc_change_data = {
+                                    query = {
                                         'changeEventId': ObjectId(change_event_id),
                                         'workspaceId': ObjectId(workspace_id),
-                                        'filePath': filePath,
+                                        'filePath': filePath
+                                    }
+
+                                    doc_change_data = {
                                         'originalContent': fileContent,
                                         'suggestedContent': updateResult['updated_content'],
                                         'diffSummary': updateResult['summary'],
                                         'patches': updateResult['patches'],
                                         'affectedChunks': [m['chunk_index'] for m in matches],
                                         'status': 'pending',
-                                        'createdAt': datetime.now(timezone.utc)
+                                        'updatedAt': datetime.now(timezone.utc)
                                     }
-                                    await docChangesColl.insert_one(doc_change_data)
+
+                                    existing_doc_change = await docChangesColl.find_one(query)
+
+                                    if existing_doc_change:
+                                        await docChangesColl.update_one(
+                                            {'_id': existing_doc_change['_id']},
+                                            {'$set': doc_change_data}
+                                        )
+                                        # Update the object for the list
+                                        doc_change_data.update(query)
+                                        doc_change_data['_id'] = existing_doc_change['_id']
+                                        doc_change_data['createdAt'] = existing_doc_change.get(
+                                            'createdAt')
+                                    else:
+                                        doc_change_data.update(query)
+                                        doc_change_data['createdAt'] = datetime.now(
+                                            timezone.utc)
+                                        result = await docChangesColl.insert_one(doc_change_data)
+                                        doc_change_data['_id'] = result.inserted_id
+
                                     created_doc_changes.append(doc_change_data)
                                     print(
                                         f"Successfully generated updates for {filePath} ({len(matches)} sections)")
@@ -393,9 +509,19 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                                 step="processing",
                                 status="processing",
                                 message=analysis['summary'],
-                                potentiallyOutdatedDocs=potentiallyOutdatedDocs,
-                                outdatedDocs=actualOutdatedDocs
+                                details={
+                                    "codeChanges": original_code_changes,
+                                    "potentiallyOutdatedDocs": potentiallyOutdatedDocs,
+                                    "outdatedDocs": actualOutdatedDocs
+                                }
                             )
+
+                        # Deduct credits
+                        await users_coll.update_one(
+                            {'_id': user['_id']},
+                            {'$inc': {'scprocessinganCredits': -
+                                      len(potentiallyOutdatedDocs)}}
+                        )
 
                         # Update ChangeEvent status
                         await change_events_coll.update_one(
@@ -442,14 +568,24 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         progress_params = {
                             'step': "processing",
                             'status': "completed",
-                            'message': analysis['summary']
+                            'message': analysis['summary'],
+                            'details': {
+                                "codeChanges": original_code_changes,
+                                "potentiallyOutdatedDocs": potentiallyOutdatedDocs,
+                                "outdatedDocs": actualOutdatedDocs
+                            }
                         }
 
                         if pr_result and pr_result.get('prUrl'):
                             update_fields['pullRequestUrl'] = pr_result['prUrl']
                             progress_params[
                                 'message'] = f"Pull Request created/updated: {pr_result['prUrl']}"
-                            progress_params['pullRequestUrl'] = pr_result['prUrl']
+                            progress_params['details'] = {
+                                "codeChanges": original_code_changes,
+                                "potentiallyOutdatedDocs": potentiallyOutdatedDocs,
+                                "outdatedDocs": actualOutdatedDocs,
+                                "pullRequestUrl": pr_result['prUrl']
+                            }
 
                         if send_progress_func:
                             await send_progress_func(**progress_params)
@@ -465,7 +601,12 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                             await send_progress_func(
                                 step="outdated_detection",
                                 status="completed",
-                                message="No outdated documentation detected"
+                                message="No outdated documentation detected",
+                                details={
+                                    "codeChanges": original_code_changes,
+                                    "potentiallyOutdatedDocs": [],
+                                    "outdatedDocs": []
+                                }
                             )
                         await change_events_coll.update_one(
                             {'_id': ObjectId(change_event_id)},
@@ -600,18 +741,26 @@ async def process_change_event(request: Request):
             if change_event:
                 workspace_id = str(change_event['workspaceId'])
                 # Publish workspace notification that a new change event started
-                await sse_manager.send_workspace_notification(
-                    workspace_id,
-                    notification_type="new_change_event",
-                    data={
-                        "changeEventId": change_event_id,
-                        "status": "pending",
-                        "type": change_event.get('type', 'unknown')
-                    }
-                )
+                # Only send if not doc-only
+                if change_event.get('type') != 'doc-only':
+                    await sse_manager.send_workspace_notification(
+                        workspace_id,
+                        notification_type="new_change_event",
+                        data={
+                            "changeEventId": change_event_id,
+                            "status": "pending",
+                            "type": change_event.get('type', 'unknown')
+                        }
+                    )
 
             # Create a progress callback that emits via SSE manager
-            async def emit_progress(step, status, message, details=None):
+            async def emit_progress(step, status, message, details={}, **kwargs):
+                # Don't send progress for doc-only events
+                if change_event and change_event.get('type') == 'doc-only':
+                    return
+
+                if kwargs:
+                    details.update(kwargs)
                 await sse_manager.send_progress(change_event_id, step, status, message, details)
 
             result = await process_change_event_handler(change_event_id, send_progress_func=emit_progress)
@@ -628,6 +777,49 @@ async def process_change_event(request: Request):
         raise
     except Exception as e:
         print(f"Error processing change event: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/retry-change-event/{change_event_id}")
+async def retry_change_event(change_event_id: str):
+    """
+    Retry a failed change event
+    """
+    db = get_db()
+    change_events_coll = db['changeevents']
+    change_event = await change_events_coll.find_one({'_id': ObjectId(change_event_id)})
+
+    if not change_event:
+        raise HTTPException(status_code=404, detail="Change event not found")
+
+    if change_event['status'] != 'failed':
+        raise HTTPException(
+            status_code=400, detail="Only failed change events can be retried")
+
+    # Reset status to pending
+    await change_events_coll.update_one(
+        {'_id': ObjectId(change_event_id)},
+        {'$set': {'status': 'pending', 'summary': 'Retrying processing...'}}
+    )
+
+    # Create a progress callback that emits via SSE manager
+    async def emit_progress(step, status, message, details={}, **kwargs):
+        if kwargs:
+            details.update(kwargs)
+        await sse_manager.send_progress(change_event_id, step, status, message, details)
+
+    # Start processing in the background (or just call the handler)
+    # For simplicity in this route, we'll call it directly
+    try:
+        # We don't await it here if we want it to be truly background,
+        # but for a retry triggered by user, they might want to see it start.
+        import asyncio
+        asyncio.create_task(process_change_event_handler(
+            change_event_id, send_progress_func=emit_progress))
+
+        return {"message": "Retry started", "status": "processing"}
+    except Exception as e:
+        print(f"Error starting retry: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

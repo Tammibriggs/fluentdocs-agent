@@ -1,30 +1,60 @@
 """
 LLM Provider utility for handling multiple AI model providers with fallback logic.
-Supports Gemini and OpenAI models with retry and fallback mechanisms.
+Supports Gemini models with retry and fallback mechanisms.
 """
 
 import asyncio
+import os
+import base64
+import hashlib
 from typing import List, Literal
 from google import genai
-from openai import AsyncOpenAI
 from config import settings
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.backends import default_backend
 
 # LLM Model configurations
 GEMINI_MODELS = [
-    'gemini-3-flash-preview',
     "gemini-2.5-flash",
-]
-
-OPENAI_MODELS = [
-    "gpt-5-mini",
+    'gemini-3-flash-preview',
 ]
 
 # Combined model list with priority order
-LLM_MODELS = GEMINI_MODELS + OPENAI_MODELS
+LLM_MODELS = GEMINI_MODELS
 
 # Retry configuration
 LLM_MAX_RETRIES = 3
 LLM_INITIAL_RETRY_DELAY = 2  # seconds
+
+
+def decrypt_api_key(encrypted_key: str) -> str:
+    """Decrypt the API key using AES-256-CBC (matching Next.js)"""
+    if not settings.encryption_key or ":" not in encrypted_key:
+        return encrypted_key
+
+    try:
+        # Ensure the key is exactly 32 bytes for aes-256-cbc (matching Next.js SHA-256 hashing)
+        key = hashlib.sha256(settings.encryption_key.encode()).digest()
+
+        iv_hex, auth_tag_hex = encrypted_key.split(":")
+        iv = bytes.fromhex(iv_hex)
+        encrypted_data = bytes.fromhex(auth_tag_hex)
+
+        cipher = Cipher(
+            algorithms.AES(key),
+            modes.CBC(iv),
+            backend=default_backend()
+        )
+        decryptor = cipher.decryptor()
+        decrypted_padded = decryptor.update(
+            encrypted_data) + decryptor.finalize()
+
+        # Remove PKCS7 padding
+        padding_len = decrypted_padded[-1]
+        return decrypted_padded[:-padding_len].decode()
+    except Exception as e:
+        print(f"Decryption failed: {e}")
+        return encrypted_key
 
 
 class LLMProviderError(Exception):
@@ -32,32 +62,29 @@ class LLMProviderError(Exception):
     pass
 
 
-def get_gemini_client() -> genai.Client:
+def get_gemini_client(api_key: str) -> genai.Client:
     """Get or create Gemini client"""
-    return genai.Client(api_key=settings.gemini_api_key)
+    key = api_key
+    if key and ":" in key:
+        key = decrypt_api_key(key)
+    return genai.Client(api_key=key)
 
 
-def get_openai_client() -> AsyncOpenAI:
-    """Get or create OpenAI async client"""
-    return AsyncOpenAI(api_key=settings.openai_api_key)
-
-
-def _get_provider_from_model(model_id: str) -> Literal["gemini", "openai"]:
+def _get_provider_from_model(model_id: str) -> Literal["gemini"]:
     """Determine which provider to use for a given model"""
     if model_id in GEMINI_MODELS:
         return "gemini"
-    elif model_id in OPENAI_MODELS:
-        return "openai"
     else:
         raise ValueError(f"Unknown model: {model_id}")
 
 
-async def call_llm(prompt: str, model_id: str = None) -> str:
+async def call_llm(prompt: str, api_key: str, model_id: str = None) -> str:
     """
     Call an LLM model with retry logic and fallback to other models.
 
     Args:
         prompt: The prompt to send to the LLM
+        api_key: The user's API key
         model_id: Optional specific model to start with. If None, tries all models in order.
 
     Returns:
@@ -79,9 +106,9 @@ async def call_llm(prompt: str, model_id: str = None) -> str:
                     f"Calling {current_model} (attempt {attempt + 1}/{LLM_MAX_RETRIES})")
 
                 if provider == "gemini":
-                    response = await call_gemini(prompt, current_model)
+                    response = await call_gemini(prompt, api_key, current_model)
                 else:
-                    response = await call_openai(prompt, current_model)
+                    raise LLMProviderError(f"Unsupported provider: {provider}")
 
                 return response
 
@@ -117,18 +144,19 @@ async def call_llm(prompt: str, model_id: str = None) -> str:
     raise LLMProviderError(error_msg)
 
 
-async def call_gemini(prompt: str, model_id: str) -> str:
+async def call_gemini(prompt: str, api_key: str, model_id: str) -> str:
     """
     Call Gemini API synchronously (wrapped for async context).
 
     Args:
         prompt: The prompt to send
+        api_key: The user's API key
         model_id: The Gemini model ID to use
 
     Returns:
         The model response text
     """
-    client = get_gemini_client()
+    client = get_gemini_client(api_key)
 
     response = client.models.generate_content(
         model=model_id,
@@ -139,39 +167,13 @@ async def call_gemini(prompt: str, model_id: str) -> str:
     return text.strip()
 
 
-async def call_openai(prompt: str, model_id: str) -> str:
-    """
-    Call OpenAI API asynchronously.
-
-    Args:
-        prompt: The prompt to send
-        model_id: The OpenAI model ID to use
-
-    Returns:
-        The model response text
-    """
-    client = get_openai_client()
-
-    response = await client.chat.completions.create(
-        model=model_id,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ]
-    )
-
-    text = response.choices[0].message.content or ""
-    return text.strip()
-
-
-async def call_llm_with_fallback(prompt: str, model_id: str = None, fallback_fn=None) -> str:
+async def call_llm_with_fallback(prompt: str, api_key: str, model_id: str = None, fallback_fn=None) -> str:
     """
     Call an LLM model with fallback to a simple function if all providers fail.
 
     Args:
         prompt: The prompt to send to the LLM
+        api_key: The user's API key
         model_id: Optional specific model to start with
         fallback_fn: Optional async function to call if all LLM providers fail.
                      Should accept no arguments and return a string.
@@ -183,7 +185,7 @@ async def call_llm_with_fallback(prompt: str, model_id: str = None, fallback_fn=
         LLMProviderError: If all models fail and no fallback provided
     """
     try:
-        return await call_llm(prompt, model_id)
+        return await call_llm(prompt, api_key, model_id)
     except LLMProviderError as e:
         if fallback_fn:
             print(f"LLM failed, using fallback: {e}")

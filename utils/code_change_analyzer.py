@@ -54,7 +54,8 @@ async def fetch_commit_diff(
 
 async def generate_code_change_summary_with_diffs(
     commits: List[Dict],
-    code_changes: List[CodeChange]
+    code_changes: List[CodeChange],
+    api_key: str
 ) -> str:
     """
     Generate a summary of code changes using LLM AI with fallback support.
@@ -62,6 +63,7 @@ async def generate_code_change_summary_with_diffs(
     Args:
         commits: List of commit information dictionaries
         code_changes: List of CodeChange objects with actual diffs
+        api_key: The user's API key
 
     Returns:
         Summary string describing the changes
@@ -110,7 +112,7 @@ Please produce a focused technical summary with the following structure and cons
 
 This summary will be used to find related documentation that may need updating, so focus on naming and repeating the concrete code changes seen in the diffs."""
 
-    result = await call_llm(prompt)
+    result = await call_llm(prompt, api_key)
     print(result)
     return result
 
@@ -156,6 +158,7 @@ async def analyze_code_changes_with_diffs(options: Dict) -> AnalysisResult:
     repo = options['repo']
     installation_id = options['installation_id']
     commits = options['commits']
+    api_key = options['api_key']
 
     # Track file history and get file states with patches array
     file_states = track_file_history(commits)
@@ -214,7 +217,7 @@ async def analyze_code_changes_with_diffs(options: Dict) -> AnalysisResult:
         f"Analyzing {len(code_changes)} files ({removed_count} removed, excluded {excluded_count} added-then-removed files)"
     )
 
-    summary = await generate_code_change_summary_with_diffs(commits, code_changes)
+    summary = await generate_code_change_summary_with_diffs(commits, code_changes, api_key)
     embedding_batch = generate_embeddings([summary])
     embedding = embedding_batch[0]
 

@@ -72,6 +72,7 @@ async def generate_doc_updates(
     full_content: str,
     outdated_matches: List[Dict],
     code_summary: str,
+    api_key: str,
     diff_context: str = ""
 ) -> Dict:
     """
@@ -169,7 +170,7 @@ FORMAT:
 
     last_error = "Unknown error"
     for attempt in range(2):  # Allow one retry for overlaps/ambiguity
-        response_text = await call_llm(prompt)
+        response_text = await call_llm(prompt, api_key)
         parsed_output = parse_llm_patches(response_text)
         patches = parsed_output["patches"]
         summary = parsed_output["summary"]
