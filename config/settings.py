@@ -8,6 +8,7 @@ load_dotenv()
 class Settings(BaseSettings):
     # MongoDB
     mongodb_uri: str = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+    mongodb_db_name: str = os.getenv("MONGODB_DB_NAME", "fluentdocs")
 
     # Embedding Service
     embedding_service_url: str = os.getenv(

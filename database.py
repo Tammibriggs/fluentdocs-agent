@@ -10,7 +10,7 @@ async def connect_db():
     global client, db
     try:
         client = motor.motor_asyncio.AsyncIOMotorClient(settings.mongodb_uri)
-        db = client.get_database()
+        db = client[settings.mongodb_db_name]
         # Verify connection
         await client.admin.command('ping')
         print("✓ Connected to MongoDB successfully")
