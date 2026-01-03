@@ -519,8 +519,7 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         # Deduct credits
                         await users_coll.update_one(
                             {'_id': user['_id']},
-                            {'$inc': {'scprocessinganCredits': -
-                                      len(potentiallyOutdatedDocs)}}
+                            {'$inc': {'scanCredits': -len(potentiallyOutdatedDocs)}}
                         )
 
                         # Update ChangeEvent status

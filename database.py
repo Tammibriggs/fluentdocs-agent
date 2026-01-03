@@ -59,6 +59,7 @@ async def connect_db():
                         "bsonType": "string",
                         "enum": ["pending", "edited", "reviewed"]
                     },
+                    "hasBeenReviewed": {"bsonType": "bool"},
                     "createdAt": {"bsonType": "date"},
                     "updatedAt": {"bsonType": "date"},
                 },
