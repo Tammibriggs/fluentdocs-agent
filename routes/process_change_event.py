@@ -47,6 +47,11 @@ async def verify_qstash_signature(request: Request, signature: str) -> bool:
         # or use a configuration setting for the public URL.
         url = str(request.url)
 
+        # Railway and other proxies forward HTTPS as HTTP internally.
+        # Ensure the protocol matches what QStash sent (usually https).
+        if request.headers.get("x-forwarded-proto") == "https":
+            url = url.replace("http://", "https://", 1)
+
         print(f'Qstash returned URL {url}')
 
         # Some environments might change the protocol or host.
@@ -519,7 +524,8 @@ async def process_change_event_handler(change_event_id: str, send_progress_func=
                         # Deduct credits
                         await users_coll.update_one(
                             {'_id': user['_id']},
-                            {'$inc': {'scanCredits': -len(potentiallyOutdatedDocs)}}
+                            {'$inc': {'scanCredits': -
+                                      len(potentiallyOutdatedDocs)}}
                         )
 
                         # Update ChangeEvent status
