@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     # Server
     port: int = int(os.getenv("PORT", "3001"))
     host: str = os.getenv("HOST", "0.0.0.0")
+    env: str = os.getenv("ENV", "development")
+    reload: bool = os.getenv("RELOAD", "true").lower(
+    ) == "true" and env != "production"
 
     # Frontend URL for CORS
     frontend_url: str = os.getenv("FRONTEND_URL", "")

@@ -744,6 +744,11 @@ async def process_change_event(request: Request):
             change_event = await change_events_coll.find_one({'_id': ObjectId(change_event_id)})
 
             if change_event:
+                # Set change event state to pending again in cases of RETRYs from Qstash
+                await change_events_coll.update_one(
+                    {'_id': ObjectId(change_event_id)},
+                    {'$set': {'status': 'pending'}}
+                )
                 workspace_id = str(change_event['workspaceId'])
                 # Publish workspace notification that a new change event started
                 # Only send if not doc-only
